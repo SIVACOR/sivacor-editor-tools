@@ -172,6 +172,12 @@ class SubmissionFiles:
         field_name="sig_file_id",
         api_type="tro_signature",
     )
+    KEY = FileSpec(
+        cli_name="key",
+        display_name="TRO HMAC Key",
+        field_name="hmac_key_file_id",
+        api_type="tro_hmac_key",
+    )
 
     @classmethod
     def all(cls) -> list[FileSpec]:
@@ -183,6 +189,7 @@ class SubmissionFiles:
             cls.TRO,
             cls.TSR,
             cls.SIG,
+            cls.KEY,
         ]
 
     @classmethod
@@ -211,6 +218,7 @@ class SubmissionFile(str, Enum):
     TRO = "tro"
     TSR = "tsr"
     SIG = "sig"
+    KEY = "key"
 
 
 def status_icon(status: str) -> str:
