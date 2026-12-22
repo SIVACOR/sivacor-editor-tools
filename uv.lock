@@ -1342,6 +1342,7 @@ extras = [
 ]
 mcp = [
     { name = "girder-mcp-auth", extra = ["resource"], marker = "python_full_version >= '3.12'" },
+    { name = "httpx", marker = "python_full_version >= '3.12'" },
 ]
 
 [package.dev-dependencies]
@@ -1353,6 +1354,7 @@ dev = [
 requires-dist = [
     { name = "girder-client" },
     { name = "girder-mcp-auth", extras = ["resource"], marker = "python_full_version >= '3.12' and extra == 'mcp'", specifier = ">=0.2.0" },
+    { name = "httpx", marker = "python_full_version >= '3.12' and extra == 'mcp'" },
     { name = "python-dateutil" },
     { name = "python-dotenv", marker = "extra == 'extras'" },
     { name = "requests", specifier = ">=2.34.2" },
