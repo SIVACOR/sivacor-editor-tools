@@ -801,8 +801,7 @@ def create_upload(name: str, size_bytes: int, upload_id: str | None = None) -> d
     and list_uploads finds it. name is the file name to store it under,
     size_bytes its exact size. Returns a command: put the file's local path in
     its first line and run it. The file goes in pieces, so it can take as long
-    as it needs; the last piece's answer gives the file_id to submit, once
-    SIVACOR has checked it stored every byte.
+    as it needs; the last piece's answer gives the file_id to submit.
 
     The command works until expires_at. If it stops early -- expired, or
     interrupted -- call this again with the same name and size_bytes and the
@@ -864,7 +863,7 @@ def create_upload(name: str, size_bytes: int, upload_id: str | None = None) -> d
             _ticket_url("upload", key), name, size_bytes, received
         ),
         "note": "Each piece prints a line of progress; the last prints file_id "
-        "and whether the upload is complete. The URL in the command lets anyone "
+        "to submit. The URL in the command lets anyone "
         "holding it add to this upload until it expires, and nothing else.",
     }
 
@@ -1023,30 +1022,21 @@ async def upload_piece(request: Request) -> Response:
         if doc.get("_modelType") != "file":
             ticket.received = doc.get("received", offset + length)
             return JSONResponse({"received": ticket.received, "size": ticket.size})
-        # The last piece: Girder answers with the file. Its size is the one
-        # the upload declared, so only the server can say whether every byte
-        # reached the disk (08_girder_upload_race_plan.md).
+        # The last piece: Girder answers with the file. No upload_integrity
+        # check: girder >= 5.0.22 cannot store other bytes than were sent
+        # (08_girder_upload_race_plan.md, U9), and submit_job still checks.
         _end_upload_tickets(
             ticket.upload_id,
             "This upload has finished; list_uploads has the file.",
         )
-        integrity = await _client().get(
-            "sivacor/upload_integrity",
-            params={"id": doc["_id"]},
-            headers={"Girder-Token": ticket.token},
+        return JSONResponse(
+            {
+                "file_id": doc["_id"],
+                "name": doc["name"],
+                "size": doc["size"],
+                "next": "Uploaded. Pass file_id to submit.",
+            }
         )
-        complete = integrity.status_code != 200 or integrity.json().get(
-            "complete", True
-        )
-        result = {"file_id": doc["_id"], "name": doc["name"], "size": doc["size"]}
-        if complete:
-            result["next"] = "Uploaded. Pass file_id to submit."
-        else:
-            result["error"] = (
-                "SIVACOR did not store exactly the bytes that were sent, so this "
-                "file cannot run. Upload it again with a new create_upload."
-            )
-        return JSONResponse(result)
 
 
 @mcp.custom_route("/download/{key}", methods=["GET"])
