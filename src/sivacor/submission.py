@@ -21,6 +21,7 @@ from .lib import (
     _get_submission_collection,
     _search_user,
     client,
+    find_submission_folder,
     image_summary,
 )
 
@@ -402,17 +403,9 @@ def get_submission(
         typer.echo("Getting a specific submission...")
     gc = client()
     root_collection = _get_submission_collection(gc)
-    params = {
-        "parentType": "collection",
-        "parentId": root_collection["_id"],
-    }
-    if "-" in submission:
-        params["name"] = submission
-    else:
-        params["jobId"] = submission
-
-    folders = gc.get("/folder", parameters=params)
-    folder = folders[0] if folders else None
+    # A folder name has dashes in it; a job id is plain hex.
+    by = "name" if "-" in submission else "job_id"
+    folder = find_submission_folder(gc, root_collection["_id"], **{by: submission})
     job = gc.get(f"/job/{folder['meta']['job_id']}") if folder else None
 
     if not folder:

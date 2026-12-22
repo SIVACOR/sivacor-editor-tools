@@ -31,11 +31,39 @@ JOB_STATUS = {
 
 
 def get_submission_collection(gc: GirderClient) -> dict:
-    """The Submissions collection; LookupError if this Girder has none."""
-    for c in gc.get("collection", parameters={"name": "Submissions"}) or []:
-        if c["name"] == "Submissions":
+    """The submissions collection; LookupError if this Girder has none.
+
+    Its name is the backend's setting sivacor.submission_collection_name, read
+    from the public settings; "Submissions", that setting's default, on a
+    backend that does not publish it.
+    """
+    name = gc.get("system/public_settings").get(
+        "sivacor.submission_collection_name", "Submissions"
+    )
+    for c in gc.get("collection", parameters={"name": name}) or []:
+        if c["name"] == name:
             return c
-    raise LookupError("No 'Submissions' collection found!")
+    raise LookupError(f"No '{name}' collection found!")
+
+
+def find_submission_folder(
+    gc: GirderClient,
+    collection_id: str,
+    job_id: str | None = None,
+    name: str | None = None,
+) -> dict | None:
+    """A submission's folder, by its job id or its own name; None if there is none.
+
+    By job id it uses SIVACOR's jobId filter on GET /folder, which needs the
+    parent named. None is also the answer before a worker has created it.
+    """
+    params = {"parentType": "collection", "parentId": collection_id}
+    if job_id is not None:
+        params["jobId"] = job_id
+    if name is not None:
+        params["name"] = name
+    found = gc.get("folder", parameters=params)
+    return found[0] if found else None
 
 
 def _get_submission_collection(gc: GirderClient) -> dict:

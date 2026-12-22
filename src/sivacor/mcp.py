@@ -20,6 +20,7 @@ in a tool's arguments or output, is in the LLM provider's transcript.
 import contextlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -30,7 +31,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .lib import JOB_STATUS, get_submission_collection
+from .lib import JOB_STATUS, find_submission_folder, get_submission_collection
 from .submission import SubmissionFiles
 
 MCP_URL = os.environ["MCP_URL"]
@@ -44,7 +45,10 @@ MAX_LOG_BYTES = 1024 * 1024
 #: client's context: 64 KiB is already ~20k tokens. Past this it is a download.
 MAX_TRO_BYTES = 64 * 1024
 
-ACTIVE = {0, 1, 2}
+#: Statuses of a job that has not finished: girder_jobs' inactive, queued and
+#: running, and girder_worker's 82x, which a job passes through mid-run --
+#: 824 (canceling) included, since the worker is still saving the run then.
+ACTIVE = {0, 1, 2, 820, 821, 822, 823, 824}
 
 WEB_UI = "the SIVACOR web interface"
 
@@ -108,32 +112,48 @@ def girder(hints=None):
         yield gc
 
 
+def _get_each(gc, paths):
+    """GET each path, concurrently, and return the answers in order.
+
+    For a tool's per-item lookups, which in sequence cost one round trip each.
+    The threads share gc's session: requests' connection pool is thread-safe
+    and holds ten connections, more than this ever uses.
+    """
+    if not paths:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(paths))) as pool:
+        return list(pool.map(gc.get, paths))
+
+
 _collection_id = None
 
 
-def _submissions_collection_id(gc):
-    # Fixed for the life of a deployment, so looked up once rather than on
-    # every get_status poll.
-    global _collection_id
-    if _collection_id is None:
-        try:
-            _collection_id = get_submission_collection(gc)["_id"]
-        except LookupError:
-            raise ToolError("This SIVACOR has no Submissions collection.") from None
-    return _collection_id
+def _resolve_collection_id(gc):
+    try:
+        return get_submission_collection(gc)["_id"]
+    except LookupError as exc:
+        raise ToolError(f"This SIVACOR has no submissions collection: {exc}") from None
 
 
 def _submission_folder(gc, job_id):
-    """The job's submission folder, or None before a worker has created it."""
-    found = gc.get(
-        "folder",
-        parameters={
-            "parentType": "collection",
-            "parentId": _submissions_collection_id(gc),
-            "jobId": job_id,
-        },
-    )
-    return found[0] if found else None
+    """The job's submission folder, or None before a worker has created it.
+
+    The collection id is cached, so get_status polls cost one request. It is
+    re-resolved on a miss, because a stale id -- a reset database, a recreated
+    collection -- misses too, and would otherwise read as "waiting for a
+    worker" forever, which the agent is told to wait out rather than cancel.
+    A miss before the worker starts thus costs two more requests.
+    """
+    global _collection_id
+    if _collection_id is None:
+        _collection_id = _resolve_collection_id(gc)
+    folder = find_submission_folder(gc, _collection_id, job_id=job_id)
+    if folder is None:
+        fresh = _resolve_collection_id(gc)
+        if fresh != _collection_id:
+            _collection_id = fresh
+            folder = find_submission_folder(gc, fresh, job_id=job_id)
+    return folder
 
 
 def _job_summary(job):
@@ -262,27 +282,30 @@ def list_uploads() -> list[dict]:
         )
         if not folders:
             return []
-        uploads = []
-        for item in gc.listItem(folders[0]["_id"]):
-            # submit_job takes a file id, not an item id.
-            for f in gc.get(f"item/{item['_id']}/files"):
-                uploads.append(
-                    {
-                        "file_id": f["_id"],
-                        "name": f["name"],
-                        "size_bytes": f["size"],
-                        "uploaded": f.get("created"),
-                    }
-                )
-    return uploads
+        items = list(gc.listItem(folders[0]["_id"]))
+        # submit_job takes a file id, not an item id.
+        files = _get_each(gc, [f"item/{item['_id']}/files" for item in items])
+    return [
+        {
+            "file_id": f["_id"],
+            "name": f["name"],
+            "size_bytes": f["size"],
+            "uploaded": f.get("created"),
+        }
+        for item_files in files
+        for f in item_files
+    ]
 
 
-# Mirrors girder-sivacor's stage_schema (rest.py) minus env_secrets, with
-# extra="forbid" throughout: the SDK otherwise drops an argument it does not
-# know, and a workflow silently stripped of a field runs as something the user
-# did not ask for.
+# The fields of girder-sivacor's stage_schema (rest.py) an agent most needs
+# described, minus env_secrets. Not the authority on what a workflow may hold:
+# extra="allow" passes any other field through, and submit checks every field
+# against the live schema (_unknown_fields). So a field the backend adds works
+# without a release here, and one it does not know is refused by name rather
+# than dropped -- the SDK's default, which would run a workflow stripped of
+# something the user asked for.
 class Stage(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     image_name: str = Field(description="An image_name from list_images.")
     image_tag: str = Field(description="One of that image's tags.")
@@ -297,7 +320,7 @@ class Stage(BaseModel):
 
 
 class Resources(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     memory_gb: int | None = Field(
         default=None,
@@ -312,7 +335,7 @@ class Resources(BaseModel):
 
 
 class Workflow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     stages: list[Stage] = Field(
         min_length=1,
@@ -330,14 +353,42 @@ class Workflow(BaseModel):
     @classmethod
     def _no_secrets(cls, data):
         # 12-D5. Girder refuses these from an MCP token too; refusing here says
-        # why before anything is sent, instead of "extra inputs not permitted".
+        # why before anything is sent. An empty list sets no secrets, and the
+        # web UI writes one into every workflow it exports, so it is dropped.
         if isinstance(data, dict) and "env_secrets" in data:
-            raise ValueError(
-                "Secrets cannot be submitted through an AI assistant, because "
-                "what it sends is seen by its language model. Submit this "
-                f"workflow from {WEB_UI} instead."
-            )
+            if data["env_secrets"]:
+                raise ValueError(
+                    "Secrets cannot be submitted through an AI assistant, because "
+                    "what it sends is seen by its language model. Submit this "
+                    f"workflow from {WEB_UI} instead."
+                )
+            data = {k: v for k, v in data.items() if k != "env_secrets"}
         return data
+
+
+def _unknown_fields(value, schema, path="workflow"):
+    """Where ``value`` has a field ``schema`` does not define, as paths.
+
+    Walks only the object/array structure. Types and values are Girder's to
+    check, and it does, but it ignores an unknown top-level field rather than
+    refusing it, so an unknown field has to be caught here.
+    """
+    if isinstance(value, dict) and "properties" in schema:
+        props = schema["properties"]
+        found = []
+        for key, sub in value.items():
+            if key not in props:
+                found.append(f"{path}.{key}")
+            else:
+                found += _unknown_fields(sub, props[key], f"{path}.{key}")
+        return found
+    if isinstance(value, list) and isinstance(schema.get("items"), dict):
+        return [
+            field
+            for i, sub in enumerate(value)
+            for field in _unknown_fields(sub, schema["items"], f"{path}[{i}]")
+        ]
+    return []
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
@@ -368,12 +419,14 @@ def submit(file_id: str, workflow: Workflow) -> dict:
             f"to run a package again, upload it again in {WEB_UI}."
         )
     }
+    body = workflow.model_dump(exclude_none=True)
     with girder(hints) as gc:
-        job = gc.post(
-            "sivacor/submit_job",
-            parameters={"id": file_id},
-            json=workflow.model_dump(exclude_none=True),
-        )
+        if unknown := _unknown_fields(body, gc.get("sivacor/workflow_schema")):
+            raise ToolError(
+                f"SIVACOR does not know {', '.join(unknown)}; nothing was "
+                "submitted. get_workflow_schema lists the fields a workflow may have."
+            )
+        job = gc.post("sivacor/submit_job", parameters={"id": file_id}, json=body)
     return {
         **_job_summary(job),
         "next": "Call get_status with this job_id. Waiting several minutes "
@@ -387,8 +440,8 @@ def get_status(job_id: str) -> dict:
 
     waiting_for_worker=true means SIVACOR is starting a machine for it, which
     routinely takes several minutes: keep polling (every minute or so), do not
-    cancel. On failure, failed_step and log_tail say what went wrong;
-    get_logs has more.
+    cancel. On failure or cancellation, log_tail (and on failure usually
+    failed_step) says why it stopped; get_logs has more.
     """
     with girder() as gc:
         job = gc.get(f"job/{job_id}")
@@ -428,8 +481,11 @@ def get_status(job_id: str) -> dict:
             "Waiting for a worker machine to start. This normally takes "
             "minutes; the submission is not stuck. Poll again later."
         )
-    if job.get("status") == 4:
-        status["failed_step"] = job.get("meta", {}).get("sivacorFailedStep")
+    # Failed or canceled: either way the agent needs to be told why it stopped,
+    # and the job log is where SIVACOR says so.
+    if job.get("status") in (4, 5):
+        if failed_step := job.get("meta", {}).get("sivacorFailedStep"):
+            status["failed_step"] = failed_step
         status["log_tail"] = _log_lines(job)[-20:]
     return status
 
@@ -471,7 +527,9 @@ def get_logs(
             # One byte more than the window, to see whether the cut falls on a
             # line boundary (_tail_lines).
             size = gc.get(f"file/{file_id}")["size"]
-            cut = size > MAX_LOG_BYTES
+            # A file of exactly MAX_LOG_BYTES + 1 is read whole: there is no
+            # byte before the window to read, so it is not cut.
+            cut = size > MAX_LOG_BYTES + 1
             offset = size - MAX_LOG_BYTES - 1 if cut else 0
             data = _read_bytes(gc, file_id, limit=MAX_LOG_BYTES + 1, offset=offset)
             if data is None:
@@ -548,26 +606,19 @@ def get_artifacts(job_id: str, include_tro: bool = False) -> dict:
                 "This submission has no results yet: a worker has not started it."
             )
         meta = folder.get("meta", {})
-        files = []
+        present = [spec for spec in ARTIFACTS if meta.get(spec.field_name)]
+        fobjs = _get_each(gc, [f"file/{meta[spec.field_name]}" for spec in present])
+        files = [
+            {"kind": spec.display_name, "name": f["name"], "size_bytes": f["size"]}
+            for spec, f in zip(present, fobjs)
+        ]
         declaration = None
-        for spec in ARTIFACTS:
-            if not (file_id := meta.get(spec.field_name)):
-                continue
-            fobj = gc.get(f"file/{file_id}")
-            files.append(
-                {
-                    "kind": spec.display_name,
-                    "name": fobj["name"],
-                    "size_bytes": fobj["size"],
-                }
-            )
-            # Its size is known already, so one too big is never downloaded.
-            if (
-                include_tro
-                and spec is SubmissionFiles.TRO
-                and fobj["size"] <= MAX_TRO_BYTES
-            ):
-                declaration = _read_bytes(gc, file_id, limit=MAX_TRO_BYTES)
+        tro = next(
+            (f for spec, f in zip(present, fobjs) if spec is SubmissionFiles.TRO), None
+        )
+        # Its size is known already, so one too big is never downloaded.
+        if include_tro and tro is not None and tro["size"] <= MAX_TRO_BYTES:
+            declaration = _read_bytes(gc, tro["_id"], limit=MAX_TRO_BYTES)
     result = {
         "job_id": job_id,
         "submission_name": folder["name"],
