@@ -1,6 +1,7 @@
 # Only what the Dockerfile copies. .env in particular may hold a live API key.
 *
 !pyproject.toml
+!uv.lock
 !README.md
 !LICENSE
 !src

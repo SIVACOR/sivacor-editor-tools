@@ -9,7 +9,8 @@ development_notes/12_mcp_server_plan.md). Configured by environment::
     MCP_URL         this server's URL, exactly as listed in mcp_auth.resource_servers
     GIRDER_API_URL  optional: reach Girder's API elsewhere (http://girder:8080/api/v1)
     HOST            optional: address to listen on (default 127.0.0.1)
-    SIVACOR_MCP_SUBMITS_PER_HOUR  optional: per-user submit limit (default 10)
+    PORT            optional: port to listen on (default 8000). Not MCP_URL's
+                    port, which is the public one a proxy answers on.
 
 What is deliberately missing: a delete tool (12-D4), any way to pass a secret
 (12-D5), and the TRO HMAC key in any form (12-D13). Each is a thing that, once
@@ -19,9 +20,6 @@ in a tool's arguments or output, is in the LLM provider's transcript.
 import contextlib
 import json
 import os
-import threading
-import time
-from collections import defaultdict, deque
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -32,33 +30,20 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .lib import JOB_STATUS, get_submission_collection
 from .submission import SubmissionFiles
 
 MCP_URL = os.environ["MCP_URL"]
 
-#: 12-D9. The server's one-active-submission rule caps concurrency; this caps
-#: churn, which MCP makes trivial (an agent "fixing" a package and resubmitting
-#: in a loop). Counted per user, over the last hour, successful submits only.
-SUBMITS_PER_HOUR = int(os.environ.get("SIVACOR_MCP_SUBMITS_PER_HOUR", "10"))
+#: How much of the end of a stdout/stderr get_logs reads. Only the last
+#: ``lines`` of it are returned; this bounds what the server downloads.
+MAX_LOG_BYTES = 1024 * 1024
 
-#: Largest text file whose content a tool returns. A TRO declaration lists
-#: every artifact, so a big package makes a big one; past this it is a download.
-MAX_TEXT_BYTES = 1024 * 1024
+#: Largest TRO declaration get_artifacts returns. It lists every artifact, so a
+#: big package makes a big one, and a tool result is read whole into the
+#: client's context: 64 KiB is already ~20k tokens. Past this it is a download.
+MAX_TRO_BYTES = 64 * 1024
 
-#: girder_jobs' statuses plus girder_worker's (82x).
-JOB_STATUS = {
-    0: "inactive",
-    1: "queued",
-    2: "running",
-    3: "success",
-    4: "error",
-    5: "canceled",
-    820: "fetching_input",
-    821: "converting_input",
-    822: "converting_output",
-    823: "pushing_output",
-    824: "canceling",
-}
 ACTIVE = {0, 1, 2}
 
 WEB_UI = "the SIVACOR web interface"
@@ -88,33 +73,54 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 
 
 @contextlib.contextmanager
-def girder_errors(by_status=None):
+def girder_errors(hints=None):
     """Turn Girder's refusals into errors the agent can read.
 
     The SDK hides an unexpected exception's text from the client, which would
     leave an agent with "Error executing tool" for what is usually a precise
     Girder message ("You already have a submission in progress ..."). A status
-    in ``by_status`` gets the text it maps to instead of Girder's.
+    in ``hints`` gets that text appended to Girder's, never in place of it: one
+    status can mean several things, and only Girder's message says which.
     """
-    by_status = by_status or {}
+    hints = hints or {}
     try:
         yield
     except HttpError as exc:
-        if exc.status in by_status:
-            raise ToolError(by_status[exc.status]) from exc
         try:
             message = json.loads(exc.responseText)["message"]
         except (ValueError, TypeError, KeyError):
             message = exc.responseText or str(exc)
-        raise ToolError(f"SIVACOR refused this (HTTP {exc.status}): {message}") from exc
+        text = f"SIVACOR refused this (HTTP {exc.status}): {message}"
+        if exc.status in hints:
+            text += f" {hints[exc.status]}"
+        raise ToolError(text) from exc
+
+
+@contextlib.contextmanager
+def girder(hints=None):
+    """A Girder client acting as the caller, on one connection for the whole tool.
+
+    Without the session every request opens its own connection, and most tools
+    make several in a row.
+    """
+    gc = mcp.girder()
+    with gc.session(), girder_errors(hints):
+        yield gc
+
+
+_collection_id = None
 
 
 def _submissions_collection_id(gc):
-    found = gc.get("collection", parameters={"name": "Submissions"})
-    for collection in found:
-        if collection["name"] == "Submissions":
-            return collection["_id"]
-    raise ToolError("This SIVACOR has no Submissions collection.")
+    # Fixed for the life of a deployment, so looked up once rather than on
+    # every get_status poll.
+    global _collection_id
+    if _collection_id is None:
+        try:
+            _collection_id = get_submission_collection(gc)["_id"]
+        except LookupError:
+            raise ToolError("This SIVACOR has no Submissions collection.") from None
+    return _collection_id
 
 
 def _submission_folder(gc, job_id):
@@ -145,8 +151,12 @@ def _log_lines(job):
     return "".join(job.get("log") or []).splitlines()
 
 
-def _read_text(gc, file_id, limit=MAX_TEXT_BYTES, offset=0):
-    """A text file's content from ``offset``, or None if more than ``limit`` bytes."""
+def _read_bytes(gc, file_id, limit, offset=0):
+    """A file's bytes from ``offset``, or None if more than ``limit`` of them.
+
+    Callers check the file's size first, so the limit is a backstop for a file
+    that grew between the two requests, not the usual way out.
+    """
     resp = gc.sendRestRequest(
         "GET",
         f"file/{file_id}/download",
@@ -154,13 +164,31 @@ def _read_text(gc, file_id, limit=MAX_TEXT_BYTES, offset=0):
         stream=True,
         jsonResp=False,
     )
-    data = b""
+    data = bytearray()
     for chunk in resp.iter_content(chunk_size=65536):
         data += chunk
         if len(data) > limit:
             resp.close()
             return None
-    return data.decode("utf-8", errors="replace")
+    return bytes(data)
+
+
+def _tail_lines(data, cut):
+    """``data``'s lines, given that it starts one byte before a cut mid-file.
+
+    That extra byte says whether the cut fell on a line boundary. If not, the
+    first line is a fragment and is dropped -- unless it is all there is, as
+    with a log ending in one very long line (a progress bar, say), where a
+    fragment beats returning nothing.
+    """
+    if not cut:
+        return data.decode("utf-8", errors="replace").splitlines()
+    before, data = data[:1], data[1:]
+    if before != b"\n":
+        _, newline, rest = data.partition(b"\n")
+        if newline and rest:
+            data = rest
+    return data.decode("utf-8", errors="replace").splitlines()
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -170,8 +198,7 @@ def list_images() -> list[dict]:
     Each image lists the software inside it (e.g. stata, r, matlab, julia).
     A stage names one image_name and one of its tags.
     """
-    gc = mcp.girder()
-    with girder_errors():
+    with girder() as gc:
         tags = gc.get("sivacor/image_tags")
         catalog = gc.get("sivacor/image_catalog")
     return [
@@ -192,8 +219,7 @@ def get_workflow_schema() -> dict:
     env_secrets: secrets can only be set in the web interface, so a workflow
     that needs them must be submitted from there.
     """
-    gc = mcp.girder()
-    with girder_errors():
+    with girder() as gc:
         schema = gc.get("sivacor/workflow_schema")
     # 12-D5: offering the field would invite an agent to ask the user for a
     # secret, which then sits in the transcript before Girder refuses it.
@@ -211,8 +237,7 @@ def get_my_limits() -> dict:
     large for the worker's own disk) may be requested, up to max_gb, rounded up
     to granularity_gb; max_gb 0 means this account is not approved for one.
     """
-    gc = mcp.girder()
-    with girder_errors():
+    with girder() as gc:
         sizes = gc.get("sivacor/worker_sizes")
         volumes = gc.get("sivacor/volume_quota")
     return {"worker_sizes": sizes, "volumes": volumes}
@@ -226,9 +251,8 @@ def list_uploads() -> list[dict]:
     out of this list, so a package that has been submitted before must be
     uploaded again to run again. Pass a file_id from here to submit.
     """
-    gc = mcp.girder()
     user_id = get_access_token().subject
-    with girder_errors():
+    with girder() as gc:
         name = gc.get("system/public_settings").get(
             "sivacor.uploads_folder_name", "Uploads"
         )
@@ -316,30 +340,6 @@ class Workflow(BaseModel):
         return data
 
 
-_recent_submits: dict[str, deque] = defaultdict(deque)
-_submits_lock = threading.Lock()
-
-
-def _check_rate(user_id):
-    now = time.monotonic()
-    with _submits_lock:
-        recent = _recent_submits[user_id]
-        while recent and now - recent[0] > 3600:
-            recent.popleft()
-        if len(recent) >= SUBMITS_PER_HOUR:
-            wait = int(3600 - (now - recent[0])) // 60 + 1
-            raise ToolError(
-                f"Submission limit reached: at most {SUBMITS_PER_HOUR} submissions "
-                f"an hour through an AI assistant. Try again in about {wait} "
-                f"minutes, or submit from {WEB_UI}."
-            )
-
-
-def _record_submit(user_id):
-    with _submits_lock:
-        _recent_submits[user_id].append(time.monotonic())
-
-
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 def submit(file_id: str, workflow: Workflow) -> dict:
     """Submit an uploaded replication package to run.
@@ -349,30 +349,31 @@ def submit(file_id: str, workflow: Workflow) -> dict:
     as it sets no secrets: a workflow needing secrets (environment variables
     such as API keys) must be submitted from the web interface.
 
-    A user may have one submission in progress at a time. Returns the job_id
-    that get_status takes.
+    A user may have one submission in progress at a time, and a limited
+    number an hour through an AI assistant. Returns the job_id that
+    get_status takes.
     """
-    user_id = get_access_token().subject
-    _check_rate(user_id)
-
-    gc = mcp.girder()
+    # The hourly limit (12-D9) is Girder's, not this server's: an MCP token
+    # can call submit_job directly, and a count kept here would reset on every
+    # restart. Its 429 says when to try again and reaches the agent as is.
     # Open item 4: submitting moves the file out of Uploads, after which the
-    # same id is refused with a bare 403 an agent would otherwise retry.
-    with girder_errors(
-        {
-            403: (
-                "This file cannot be submitted: it is no longer among the "
-                "user's uploads, usually because it was already submitted. "
-                f"Upload the package again in {WEB_UI}, then use list_uploads."
-            )
-        }
-    ):
+    # same id is refused with a bare 403 an agent would otherwise retry. The
+    # same 403 ("Admin access denied") also answers a file the user can read
+    # but did not upload, so the hint names both rather than guessing.
+    hints = {
+        403: (
+            "A file can be submitted only while it is in the user's own "
+            "uploads: one already submitted has moved out of them, and one "
+            "someone else uploaded never was. Use a file_id from list_uploads; "
+            f"to run a package again, upload it again in {WEB_UI}."
+        )
+    }
+    with girder(hints) as gc:
         job = gc.post(
             "sivacor/submit_job",
             parameters={"id": file_id},
             json=workflow.model_dump(exclude_none=True),
         )
-    _record_submit(user_id)
     return {
         **_job_summary(job),
         "next": "Call get_status with this job_id. Waiting several minutes "
@@ -389,8 +390,7 @@ def get_status(job_id: str) -> dict:
     cancel. On failure, failed_step and log_tail say what went wrong;
     get_logs has more.
     """
-    gc = mcp.girder()
-    with girder_errors():
+    with girder() as gc:
         job = gc.get(f"job/{job_id}")
         if job.get("type") != "sivacor_submission":
             raise ToolError(f"{job_id} is not a SIVACOR submission.")
@@ -447,8 +447,7 @@ def get_logs(
     available once the run has finished.
     """
     lines = max(1, min(lines, 2000))
-    gc = mcp.girder()
-    with girder_errors():
+    with girder() as gc:
         job = gc.get(f"job/{job_id}")
         if source == "job":
             text = _log_lines(job)
@@ -469,12 +468,24 @@ def get_logs(
                     "note": note,
                 }
             # Only the end of a big log is read: that is where a failure is.
+            # One byte more than the window, to see whether the cut falls on a
+            # line boundary (_tail_lines).
             size = gc.get(f"file/{file_id}")["size"]
-            offset = max(0, size - MAX_TEXT_BYTES)
-            content = _read_text(gc, file_id, offset=offset)
-            text = content.splitlines()
-            if offset:
-                text = text[1:]  # the first line is cut mid-way
+            cut = size > MAX_LOG_BYTES
+            offset = size - MAX_LOG_BYTES - 1 if cut else 0
+            data = _read_bytes(gc, file_id, limit=MAX_LOG_BYTES + 1, offset=offset)
+            if data is None:
+                raise ToolError(f"The {source} grew while it was read; try again.")
+            text = _tail_lines(data, cut)
+            if cut:
+                return {
+                    "job_id": job_id,
+                    "source": source,
+                    "truncated": True,
+                    "note": f"The {source} is {size} bytes; only its last "
+                    f"{MAX_LOG_BYTES} were read, so earlier lines are not counted.",
+                    "lines": text[-lines:],
+                }
     return {
         "job_id": job_id,
         "source": source,
@@ -492,8 +503,7 @@ def cancel(job_id: str) -> dict:
     get_status shows submission_status "canceling" for a few seconds while the
     worker saves it, then "failed".
     """
-    gc = mcp.girder()
-    with girder_errors():
+    with girder() as gc:
         # SIVACOR's own route: core's PUT /job/:id/cancel refuses MCP tokens
         # (12-D11).
         job = gc.put(f"sivacor/job/{job_id}/cancel")
@@ -503,8 +513,7 @@ def cancel(job_id: str) -> dict:
 @mcp.tool(annotations=READ_ONLY)
 def list_submissions(limit: int = 20) -> list[dict]:
     """This user's submissions, newest first."""
-    gc = mcp.girder()
-    with girder_errors():
+    with girder() as gc:
         jobs = gc.get(
             "job",
             parameters={
@@ -519,21 +528,20 @@ def list_submissions(limit: int = 20) -> list[dict]:
 
 #: What get_artifacts reports. The HMAC key is not among them (12-D13).
 ARTIFACTS = [spec for spec in SubmissionFiles.all() if spec is not SubmissionFiles.KEY]
-#: Returned whole when asked for: the rest are binary or a whole package.
-TEXT_ARTIFACTS = {SubmissionFiles.TRO.field_name}
 
 
 @mcp.tool(annotations=READ_ONLY)
-def get_artifacts(job_id: str, include_tro: bool = True) -> dict:
+def get_artifacts(job_id: str, include_tro: bool = False) -> dict:
     """The results of a finished submission.
 
     Lists the files SIVACOR produced (the replicated package, the TRO
-    declaration, its signature and timestamp, the run's output logs) and, with
-    include_tro, returns the TRO declaration itself (JSON-LD). Files download
-    from the web interface; logs read through get_logs.
+    declaration, its signature and timestamp, the run's output logs). With
+    include_tro=true it also returns the TRO declaration itself (JSON-LD), if
+    it is small enough; it lists every file in the package, so it is often
+    large. Ask for it only when its contents are needed. Files download from
+    the web interface; logs read through get_logs.
     """
-    gc = mcp.girder()
-    with girder_errors():
+    with girder() as gc:
         folder = _submission_folder(gc, job_id)
         if folder is None:
             raise ToolError(
@@ -553,8 +561,13 @@ def get_artifacts(job_id: str, include_tro: bool = True) -> dict:
                     "size_bytes": fobj["size"],
                 }
             )
-            if include_tro and spec.field_name in TEXT_ARTIFACTS:
-                declaration = _read_text(gc, file_id)
+            # Its size is known already, so one too big is never downloaded.
+            if (
+                include_tro
+                and spec is SubmissionFiles.TRO
+                and fobj["size"] <= MAX_TRO_BYTES
+            ):
+                declaration = _read_bytes(gc, file_id, limit=MAX_TRO_BYTES)
     result = {
         "job_id": job_id,
         "submission_name": folder["name"],
@@ -568,7 +581,8 @@ def get_artifacts(job_id: str, include_tro: bool = True) -> dict:
         result["tro_declaration"] = (
             json.loads(declaration)
             if declaration is not None
-            else "Too large to return here; download it from the web interface."
+            else f"Larger than {MAX_TRO_BYTES} bytes, too large to return "
+            f"here; download it from {WEB_UI}."
         )
     # 12-D13: that the key exists is useful to say; nothing that reaches it is.
     if meta.get(SubmissionFiles.KEY.field_name):
@@ -580,12 +594,14 @@ def get_artifacts(job_id: str, include_tro: bool = True) -> dict:
 
 
 def main():
-    url = urlsplit(MCP_URL)
+    # Only the path comes from MCP_URL: its port is the public one, which
+    # behind a proxy is not what this process should bind (443 would fail
+    # outright as a non-root user).
     mcp.run(
         "streamable-http",
         host=os.environ.get("HOST", "127.0.0.1"),
-        port=url.port or 8000,
-        streamable_http_path=url.path or "/",
+        port=int(os.environ.get("PORT", "8000")),
+        streamable_http_path=urlsplit(MCP_URL).path or "/",
     )
 
 

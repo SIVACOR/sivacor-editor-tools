@@ -11,14 +11,40 @@ def client() -> GirderClient:
     return gc
 
 
+#: Girder job statuses: girder_jobs' (0-5) plus girder_worker's (82x). One map
+#: for the CLI and the MCP server, so the two never describe a job differently.
+#: 3 and 4 are girder_jobs' SUCCESS and ERROR, named as a submission folder's
+#: meta.status names them.
+JOB_STATUS = {
+    0: "inactive",
+    1: "queued",
+    2: "running",
+    3: "completed",
+    4: "failed",
+    5: "canceled",
+    820: "fetching_input",
+    821: "converting_input",
+    822: "converting_output",
+    823: "pushing_output",
+    824: "canceling",
+}
+
+
+def get_submission_collection(gc: GirderClient) -> dict:
+    """The Submissions collection; LookupError if this Girder has none."""
+    for c in gc.get("collection", parameters={"name": "Submissions"}) or []:
+        if c["name"] == "Submissions":
+            return c
+    raise LookupError("No 'Submissions' collection found!")
+
+
 def _get_submission_collection(gc: GirderClient) -> dict:
-    root_collection = gc.get("/collection", parameters={"name": "Submissions"})
-    if root_collection:
-        for c in root_collection:
-            if c["name"] == "Submissions":
-                return c
-    typer.echo("No 'Submissions' collection found!", err=True)
-    raise typer.Abort()
+    try:
+        return get_submission_collection(gc)
+    except LookupError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Abort() from exc
+
 
 def _search_user(gc: GirderClient, user: str) -> dict:
     typer.echo(f"Searching for user with text: {user}")
