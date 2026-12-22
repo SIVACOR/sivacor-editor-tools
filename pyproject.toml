@@ -36,9 +36,16 @@ dependencies = [
 extras = [
     "python-dotenv",
 ]
+# The server alone needs 3.12 (girder-mcp-auth does). An extra cannot raise the
+# interpreter floor, so it is a marker here: on an older Python the CLI still
+# installs and the extra installs nothing.
+mcp = [
+    "girder-mcp-auth[resource]>=0.2.0; python_version >= '3.12'",
+]
 
 [project.scripts]
 sivacor = "sivacor.cli:app"
+sivacor-mcp = "sivacor.mcp:main"
 
 [dependency-groups]
 dev = [

@@ -11,14 +11,68 @@ def client() -> GirderClient:
     return gc
 
 
+#: Girder job statuses: girder_jobs' (0-5) plus girder_worker's (82x). One map
+#: for the CLI and the MCP server, so the two never describe a job differently.
+#: 3 and 4 are girder_jobs' SUCCESS and ERROR, named as a submission folder's
+#: meta.status names them.
+JOB_STATUS = {
+    0: "inactive",
+    1: "queued",
+    2: "running",
+    3: "completed",
+    4: "failed",
+    5: "canceled",
+    820: "fetching_input",
+    821: "converting_input",
+    822: "converting_output",
+    823: "pushing_output",
+    824: "canceling",
+}
+
+
+def get_submission_collection(gc: GirderClient) -> dict:
+    """The submissions collection; LookupError if this Girder has none.
+
+    Its name is the backend's setting sivacor.submission_collection_name, read
+    from the public settings; "Submissions", that setting's default, on a
+    backend that does not publish it.
+    """
+    name = gc.get("system/public_settings").get(
+        "sivacor.submission_collection_name", "Submissions"
+    )
+    for c in gc.get("collection", parameters={"name": name}) or []:
+        if c["name"] == name:
+            return c
+    raise LookupError(f"No '{name}' collection found!")
+
+
+def find_submission_folder(
+    gc: GirderClient,
+    collection_id: str,
+    job_id: str | None = None,
+    name: str | None = None,
+) -> dict | None:
+    """A submission's folder, by its job id or its own name; None if there is none.
+
+    By job id it uses SIVACOR's jobId filter on GET /folder, which needs the
+    parent named. None is also the answer before a worker has created it.
+    """
+    params = {"parentType": "collection", "parentId": collection_id}
+    if job_id is not None:
+        params["jobId"] = job_id
+    if name is not None:
+        params["name"] = name
+    found = gc.get("folder", parameters=params)
+    return found[0] if found else None
+
+
 def _get_submission_collection(gc: GirderClient) -> dict:
-    root_collection = gc.get("/collection", parameters={"name": "Submissions"})
-    if root_collection:
-        for c in root_collection:
-            if c["name"] == "Submissions":
-                return c
-    typer.echo("No 'Submissions' collection found!", err=True)
-    raise typer.Abort()
+    try:
+        return get_submission_collection(gc)
+    except LookupError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Abort() from exc
+
 
 def _search_user(gc: GirderClient, user: str) -> dict:
     typer.echo(f"Searching for user with text: {user}")

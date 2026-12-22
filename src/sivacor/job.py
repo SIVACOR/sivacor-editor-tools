@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.table import Table
 from tzlocal import get_localzone
 
-from .lib import client
+from .lib import JOB_STATUS, client
 
 console = Console()
 app = typer.Typer()
@@ -141,12 +141,4 @@ def get_job(job_id: str) -> None:
 
 
 def status_code_to_str(code: int) -> str:
-    status_map = {
-        0: "Inactive",
-        1: "Queued",
-        2: "Running",
-        3: "Completed",
-        4: "Failed",
-        5: "Canceled",
-    }
-    return status_map.get(code, "Unknown")
+    return JOB_STATUS.get(code, "unknown").replace("_", " ").capitalize()
