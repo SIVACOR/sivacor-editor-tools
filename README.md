@@ -65,8 +65,9 @@
 ## MCP server
 
 `sivacor-mcp` lets a researcher drive their own submissions from an MCP client
-(Claude, the MCP Inspector, ...): list images and limits, find an uploaded
-package, submit it, watch it, cancel it, and read the signed TRO. Users sign in
+(Claude, the MCP Inspector, ...): list images and limits, upload a package or
+find one uploaded in the web interface, submit it, watch it, cancel it, read the
+signed TRO, and get short-lived download links for the results. Users sign in
 with OAuth through Girder's `mcp_auth` plugin
 ([girder-mcp-auth](https://github.com/Xarthisius/girder-mcp-auth)); an API key
 is not accepted. It needs Python 3.12 (the CLI alone runs on 3.10) and the
@@ -87,6 +88,15 @@ limit is Girder's setting `sivacor.mcp_submits_per_hour`. The `Dockerfile` build
 By design there is no delete tool, no way to pass secrets, and no tool returns a
 submission's TRO HMAC key: what a tool receives or returns reaches the AI
 provider's transcript. Those stay in the web interface.
+
+Files never pass through tool arguments. `create_upload` returns a shell command
+that PUTs the file to a one-time URL on this server in 16 MiB pieces (Traefik cuts
+any request after 60 s, so one multi-GB PUT would never finish); each piece is
+streamed on to Girder's chunked upload as the user, and a stopped upload resumes
+from a new `create_upload` with its `upload_id`. `get_download_link` returns a URL
+that streams one result file from Girder for 15 minutes. Both URLs are
+credentials that end with the sign-in token behind them, or sooner, and live in
+this process's memory, so the server must run as a single replica.
 
 ## Development
 

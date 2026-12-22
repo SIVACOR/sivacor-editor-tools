@@ -41,6 +41,9 @@ extras = [
 # installs and the extra installs nothing.
 mcp = [
     "girder-mcp-auth[resource]>=0.2.0; python_version >= '3.12'",
+    # Relays ticket uploads and downloads to Girder (12-P3); already there
+    # through the mcp SDK, named because sivacor.mcp imports it.
+    "httpx; python_version >= '3.12'",
 ]
 
 [project.scripts]
