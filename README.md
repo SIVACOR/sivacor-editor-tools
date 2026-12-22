@@ -62,6 +62,30 @@
    sivacor user list
    ```
 
+## MCP server
+
+`sivacor-mcp` lets a researcher drive their own submissions from an MCP client
+(Claude, the MCP Inspector, ...): list images and limits, find an uploaded
+package, submit it, watch it, cancel it, and read the signed TRO. Users sign in
+with OAuth through Girder's `mcp_auth` plugin
+([girder-mcp-auth](https://github.com/Xarthisius/girder-mcp-auth)); an API key
+is not accepted. It needs Python 3.12 and the `mcp` extra:
+
+```bash
+uv tool install "sivacor[mcp] @ git+https://github.com/SIVACOR/sivacor-editor-tools.git"
+GIRDER_URL=https://girder.sivacor.org MCP_URL=https://mcp.sivacor.org/mcp sivacor-mcp
+```
+
+`MCP_URL` must be listed in the Girder's `mcp_auth.resource_servers`.
+`GIRDER_API_URL` reaches the API somewhere other than `$GIRDER_URL/api/v1`, `HOST`
+sets the listen address (default `127.0.0.1`), and `SIVACOR_MCP_SUBMITS_PER_HOUR`
+the per-user submit limit (default 10). The `Dockerfile` builds it as an image
+(`docker build -t xarthisius/sivacor-mcp:dev .`).
+
+By design there is no delete tool, no way to pass secrets, and no tool returns a
+submission's TRO HMAC key: what a tool receives or returns reaches the AI
+provider's transcript. Those stay in the web interface.
+
 ## Development
 
 The project is managed with `uv`; `uv.lock` pins the full dependency set.

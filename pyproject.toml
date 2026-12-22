@@ -7,7 +7,7 @@ name = "sivacor"
 version = "0.1.10"
 description = "A tool for interacting with SIVACOR platform."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 authors = [
   {name = "Kacper Kowalik", email = "xarthisius.kk@gmail.com"},
 ]
@@ -15,8 +15,6 @@ license = "MIT"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Operating System :: OS Independent",
@@ -36,9 +34,13 @@ dependencies = [
 extras = [
     "python-dotenv",
 ]
+mcp = [
+    "girder-mcp-auth[resource]>=0.2.0",
+]
 
 [project.scripts]
 sivacor = "sivacor.cli:app"
+sivacor-mcp = "sivacor.mcp:main"
 
 [dependency-groups]
 dev = [
